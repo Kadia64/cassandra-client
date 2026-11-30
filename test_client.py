@@ -326,3 +326,26 @@ def test_the_last_sync_rides_on_the_heartbeat(tmp_path, monkeypatch) -> None:
     client.try_heartbeat(client.load_config())
     beat = next(b for p, b in calls if p.endswith("/heartbeat"))
     assert beat["sync"]["offered"] == 3
+
+
+def test_commands_are_installed_and_kept_in_step(tmp_path) -> None:
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    src.mkdir()
+    (src / "check.md").write_text("v1")
+    (src / "old.md").write_text("old")
+    assert sorted(client.install_commands(src, dst)) == ["check.md", "old.md"]
+    assert client.install_commands(src, dst) == []           # nothing changed
+
+    (src / "check.md").write_text("v2")
+    (src / "old.md").unlink()
+    assert sorted(client.install_commands(src, dst)) == ["-old.md", "check.md"]
+    assert (dst / "check.md").read_text() == "v2" and not (dst / "old.md").exists()
+
+
+def test_a_command_the_user_wrote_is_never_replaced(tmp_path) -> None:
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    src.mkdir(); dst.mkdir()
+    (src / "check.md").write_text("ours")
+    (dst / "check.md").write_text("theirs")
+    client.install_commands(src, dst)
+    assert (dst / "check.md").read_text() == "theirs"

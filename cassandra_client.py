@@ -30,7 +30,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 CONFIG = Path.home() / ".cassandra" / "client.json"
 DEFAULT_INTERVAL = 300
 TIMEOUT = 60
@@ -476,8 +476,51 @@ def cmd_update(args) -> None:
         print(f"already on the wanted version ({want})")
 
 
+# ---- slash commands ---------------------------------------------------------
+# The commands every machine should have (/cassandra:check, /cassandra:new-project)
+# live in this repo's commands/ and are copied into the user's own command folder,
+# so they work in every project on the machine. They ride the same update as the
+# client itself: promote a change and every machine has it after its next restart.
+#
+# Only the cassandra/ namespace is touched, and inside it only files this client
+# put there (listed in MANIFEST), so a command the user wrote by hand survives.
+
+COMMANDS_SRC = HERE / "commands"
+COMMANDS_DST = Path.home() / ".claude" / "commands" / "cassandra"
+COMMANDS_MANIFEST = ".installed-by-cassandra-client"
+
+
+def install_commands(src: Path = COMMANDS_SRC, dst: Path = COMMANDS_DST) -> list[str]:
+    """Sync the shipped commands into `dst`. Returns what changed."""
+    if not src.is_dir():
+        return []
+    dst.mkdir(parents=True, exist_ok=True)
+    manifest = dst / COMMANDS_MANIFEST
+    previous = set(manifest.read_text(encoding="utf-8").split()) if manifest.is_file() else set()
+    shipped = {f.name: f.read_text(encoding="utf-8") for f in sorted(src.glob("*.md"))}
+    changed = []
+    for name, body in shipped.items():
+        target = dst / name
+        if target.is_file() and name not in previous:
+            continue                        # the user's own file — not ours to replace
+        if not target.is_file() or target.read_text(encoding="utf-8") != body:
+            target.write_text(body, encoding="utf-8")
+            changed.append(name)
+    for name in previous - set(shipped):    # retired commands
+        (dst / name).unlink(missing_ok=True)
+        changed.append(f"-{name}")
+    manifest.write_text("\n".join(sorted(shipped)) + "\n", encoding="utf-8")
+    return changed
+
+
 def cmd_watch(args) -> None:
     interval = args.interval
+    try:
+        changed = install_commands()
+        if changed:
+            print(f"commands: {', '.join(changed)}")
+    except OSError as exc:                  # never worth stopping the sync over
+        print(f"commands not installed: {exc}")
     print(f"watching every {interval}s — ctrl-c to stop")
     while True:
         cfg = load_config()

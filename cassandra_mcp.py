@@ -528,18 +528,18 @@ def roadmap_expand(slug: str, goal: str, roadmap: str = "main", title: str = "")
 # git can carry them between machines.
 
 
-def _git_remote() -> str:
+def _git_remote(folder: Path | None = None) -> str:
     """This repo's origin URL, or "" if there is no git or no remote."""
     import subprocess
     try:
-        done = subprocess.run(["git", "remote", "get-url", "origin"],
+        done = subprocess.run(["git", "-C", str(folder or Path.cwd()), "remote", "get-url", "origin"],
                               capture_output=True, text=True, timeout=10)
     except (OSError, subprocess.SubprocessError):
         return ""
     return done.stdout.strip() if done.returncode == 0 else ""
 
 
-def _write_scaffold(scaffold: dict[str, str]) -> list[str]:
+def _write_scaffold(scaffold: dict[str, str], folder: Path | None = None) -> list[str]:
     """Write `{relative path: contents}` under the cwd. Never overwrites.
 
     Skipping rather than clobbering matters for `.gitignore` and `CLAUDE.md`,
@@ -547,7 +547,7 @@ def _write_scaffold(scaffold: dict[str, str]) -> list[str]:
     """
     written = []
     for relative, body in sorted(scaffold.items()):
-        target = Path.cwd() / relative
+        target = (folder or Path.cwd()) / relative
         if target.exists():
             continue
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -572,28 +572,35 @@ def _write_scaffold(scaffold: dict[str, str]) -> list[str]:
                    "description": "The git remote, if there is one — e.g. "
                                   "https://github.com/you/thing.git. Recorded so "
                                   "project_context can say where the code lives."},
+          "path": {"type": "string",
+                   "description": "The repo's folder, if it is not the one this "
+                                  "session started in (e.g. a project just created "
+                                  "by /cassandra:new-project). Default: the cwd."},
       },
       required=("name",))
-def project_new(name: str, description: str = "", repo: str = "") -> str:
+def project_new(name: str, description: str = "", repo: str = "", path: str = "") -> str:
+    target = Path(path).expanduser().resolve() if path else Path.cwd()
+    if not target.is_dir():
+        raise RuntimeError(f"{target} is not a folder")
     cfg = load_config()
     machine_id = cfg.get("machine_id", "")
     body: dict[str, Any] = {
         "name": name, "description": description,
-        "machine_id": machine_id, "cwd": str(Path.cwd()),
+        "machine_id": machine_id, "cwd": str(target),
     }
     if not repo:
         # Ask git rather than the user: the remote is already configured in the
         # repo you are standing in, and a link retyped by hand is a link that
         # can be wrong.
-        repo = _git_remote()
+        repo = _git_remote(target)
     if repo:
         body["code"] = {"kind": "git", "url": repo, "machine_id": machine_id}
     project = call_brain("POST", "/api/projects", body)
-    written = _write_scaffold(project.get("scaffold") or {})
+    written = _write_scaffold(project.get("scaffold") or {}, target)
     code = (project.get("code") or {})
     lines = [f"Created project '{project['slug']}' ({project['name']}).",
              *([f"Code: {code['url']}"] if code.get("url") else []),
-             f"Linked {cfg.get('machine_id', '?')}:{Path.cwd()} — transcripts "
+             f"Linked {cfg.get('machine_id', '?')}:{target} — transcripts "
              f"from here now file themselves, including ones already uploaded."]
     if written:
         lines.append("Wrote: " + ", ".join(written))
@@ -611,15 +618,23 @@ def project_new(name: str, description: str = "", repo: str = "") -> str:
       "it does for anything being migrated or cloned onto another machine. "
       "Writes .claude/cassandra.json and .mcp.json, and registers this machine "
       "and directory so its transcripts file themselves. Run from the repo root.",
-      params={"slug": SLUG}, required=("slug",))
-def project_link(slug: str) -> str:
+      params={"slug": SLUG,
+          "path": {"type": "string",
+                   "description": "The repo's folder, if it is not the one this "
+                                  "session started in (e.g. a project just created "
+                                  "by /cassandra:new-project). Default: the cwd."},
+      }, required=("slug",))
+def project_link(slug: str, path: str = "") -> str:
+    target = Path(path).expanduser().resolve() if path else Path.cwd()
+    if not target.is_dir():
+        raise RuntimeError(f"{target} is not a folder")
     cfg = load_config()
     project = call_brain("POST", f"/api/projects/{slug}/link", {
-        "machine_id": cfg.get("machine_id", ""), "cwd": str(Path.cwd()),
+        "machine_id": cfg.get("machine_id", ""), "cwd": str(target),
     })
-    written = _write_scaffold(project.get("scaffold") or {})
+    written = _write_scaffold(project.get("scaffold") or {}, target)
     lines = [f"Linked this repo to '{project['slug']}' ({project['name']}).",
-             f"{cfg.get('machine_id', '?')}:{Path.cwd()} is now a transcript "
+             f"{cfg.get('machine_id', '?')}:{target} is now a transcript "
              f"source — anything already uploaded from here has been re-filed."]
     if written:
         lines.append("Wrote: " + ", ".join(written))
@@ -629,6 +644,188 @@ def project_link(slug: str) -> str:
     lines.append("Commit .claude/cassandra.json — it is what identifies this "
                  "repo, so other clones of it need no setup at all.")
     return "\n".join(lines)
+
+
+# ---- checking and maintaining a project ------------------------------------
+
+def _git(*args: str, folder: Path | None = None) -> str:
+    """Output of a git command in `folder` (the cwd), or "" if it fails."""
+    import subprocess
+    try:
+        done = subprocess.run(["git", "-C", str(folder or Path.cwd()), *args],
+                              capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return done.stdout.strip() if done.returncode == 0 else ""
+
+
+def _marker(start: Path | None = None) -> tuple[Path | None, dict]:
+    """The nearest `.claude/cassandra.json` above `start` (the cwd), and what it says."""
+    here = (start or Path.cwd()).resolve()
+    for folder in (here, *here.parents):
+        found = folder / ".claude" / "cassandra.json"
+        if found.is_file():
+            try:
+                return folder, json.loads(found.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                return folder, {}
+    return None, {}
+
+
+def _newest_session(root: Path) -> tuple[str, str, str]:
+    """(session_id, sha256, dirname) of the newest transcript for `root`, or blanks.
+
+    Claude Code stores a folder's sessions under ~/.claude/projects/ in a
+    directory named after the path with every non-alphanumeric turned into '-'.
+    """
+    import hashlib
+    import re
+    dirname = re.sub(r"[^A-Za-z0-9]", "-", str(root))
+    folder = Path.home() / ".claude" / "projects" / dirname
+    files = sorted(folder.glob("*.jsonl"), key=lambda f: f.stat().st_mtime) if folder.is_dir() else []
+    if not files:
+        return "", "", dirname
+    newest = files[-1]
+    return newest.stem, hashlib.sha256(newest.read_bytes()).hexdigest(), dirname
+
+
+MARK = {"ok": "✓", "warn": "!", "fail": "✗"}
+
+
+@tool("project_check",
+      "Check that the folder you are in is properly connected to Cassandra, on "
+      "both ends: linked to a project, MCP and CLAUDE.md set up, git remote "
+      "recorded, transcripts arriving, roadmap current, project doc linked. "
+      "Returns a checklist with a suggested fix for anything missing. Takes no "
+      "arguments unless you are checking a folder other than the one this "
+      "session started in.",
+      params={"path": {"type": "string", "description": "Folder to check. Default: the cwd."}})
+def project_check(path: str = "") -> str:
+    target = Path(path).expanduser().resolve() if path else Path.cwd()
+    if not target.is_dir():
+        raise RuntimeError(f"{target} is not a folder")
+    cfg = load_config()
+    root, marker = _marker(target)
+    local: list[tuple[str, str, str, str | None]] = []   # (status, name, detail, fix)
+
+    repo_root = Path(_git("rev-parse", "--show-toplevel", folder=target) or target)
+    if root is None:
+        local.append(("fail", "linked", "no .claude/cassandra.json — this folder is not "
+                      "linked to a Cassandra project",
+                      "project_link(slug=...) if the project exists, project_new(...) if not"))
+    else:
+        local.append(("ok", "linked", f"marker for '{marker.get('slug', '?')}' in {root}", None))
+
+    base = root or repo_root
+    mcp = base / ".mcp.json"
+    has_mcp = mcp.is_file() and "cassandra" in mcp.read_text(encoding="utf-8", errors="replace")
+    local.append(("ok" if has_mcp else "warn", ".mcp.json",
+                  "lists the cassandra server" if has_mcp else
+                  "does not list the cassandra server (it still works if it is set up "
+                  "for your user, but the repo is not self-contained)",
+                  None if has_mcp else "project_link(slug=...) writes it"))
+    claude_md = base / "CLAUDE.md"
+    text = claude_md.read_text(encoding="utf-8", errors="replace") if claude_md.is_file() else ""
+    local.append(("ok" if "Cassandra" in text else "warn", "CLAUDE.md",
+                  "mentions Cassandra" if "Cassandra" in text else
+                  ("missing" if not text else "never mentions Cassandra, so sessions here "
+                   "will not keep the roadmap current"),
+                  None if "Cassandra" in text else
+                  "add the '## Cassandra' section from a project created by project_new"))
+
+    remote = _git("remote", "get-url", "origin", folder=target)
+    branch = _git("branch", "--show-current", folder=target)
+    if not _git("rev-parse", "--git-dir", folder=target):
+        local.append(("warn", "git", "not a git repository", "git init, then gh repo create"))
+    else:
+        dirty = len([l for l in _git("status", "--porcelain", folder=target).splitlines() if l.strip()])
+        ahead = _git("rev-list", "--count", "@{u}..HEAD", folder=target)
+        bits = [f"on {branch or 'a detached HEAD'}"]
+        bits.append(f"{dirty} uncommitted file(s)" if dirty else "clean")
+        if ahead and ahead != "0":
+            bits.append(f"{ahead} commit(s) not pushed")
+        elif not ahead and remote:
+            bits.append("branch has no upstream")
+        local.append(("ok", "git", ", ".join(bits), None))
+
+    session_id, session_hash, dirname = _newest_session(base)
+
+    lines = [f"Cassandra check — {base}", "", "This machine:"]
+    lines += [f"  {MARK[s]} {n}: {d}" + (f"\n      fix: {f}" if f else "") for s, n, d, f in local]
+
+    slug = marker.get("slug")
+    projects = call_brain("GET", "/api/projects").get("projects", [])
+    if marker.get("id"):
+        # The id is authoritative; a project can be renamed and its slug with it.
+        for p in projects:
+            if p.get("id") == marker["id"]:
+                slug = p["slug"]
+    else:
+        # No marker, but the server may still route this folder by its path —
+        # that is how older projects were linked. Check that project anyway,
+        # and say how to make the link travel with the repo.
+        machine = cfg.get("machine_id", "")
+        for p in projects:
+            if any(src.get("machine_id") == machine and str(base).startswith(src.get("cwd") or "\0")
+                   for src in p.get("transcript_sources") or []):
+                slug = p["slug"]
+                local[0] = ("warn", "linked",
+                            f"routed to '{slug}' by its path only — no .claude/cassandra.json, "
+                            "so a clone or a renamed folder loses the link",
+                            f"project_link(slug='{slug}')")
+                lines = [f"Cassandra check — {base}", "", "This machine:"]
+                lines += [f"  {MARK[s]} {n}: {d}" + (f"\n      fix: {f}" if f else "")
+                          for s, n, d, f in local]
+                break
+    if slug:
+        try:
+            report = call_brain("GET", f"/api/projects/{slug}/health", params={
+                "machine_id": cfg.get("machine_id", ""), "cwd": str(base), "remote": remote,
+                "session_id": session_id, "session_hash": session_hash, "dirname": dirname})
+        except RuntimeError as exc:
+            lines += ["", f"Cassandra: could not check '{slug}': {exc}"]
+        else:
+            lines += ["", f"Cassandra ({report['name']}, `{slug}`):"]
+            for name, c in report["checks"].items():
+                lines.append(f"  {MARK.get(c['status'], '?')} {name}: {c['detail']}"
+                             + (f"\n      fix: {c['fix']}" if c.get("fix") else ""))
+    problems = sum(l.lstrip().startswith(("✗", "!")) for l in lines)
+    lines += ["", "All connected." if not problems else
+              f"{problems} item(s) to look at. Offer to apply the fixes; do not apply "
+              "them without asking."]
+    return "\n".join(lines)
+
+
+@tool("project_doc_add",
+      "Link a document to a project — a Claude Docs link (claude.ai/artifact/...), "
+      "a Google Doc, or any https link. primary=true marks the project's living "
+      "document, the one kept up to date as the project grows; there is at most "
+      "one. Re-adding a URL updates its title or primary flag.",
+      params={"slug": SLUG,
+              "url": {"type": "string", "description": "The document's https link."},
+              "title": {"type": "string", "description": "What the doc is, in a few words."},
+              "primary": {"type": "boolean", "description": "Make this the living doc."}},
+      required=("slug", "url"))
+def project_doc_add(slug: str, url: str, title: str = "", primary: bool = False) -> str:
+    docs = call_brain("POST", f"/api/projects/{slug}/docs",
+                      {"url": url, "title": title, "primary": primary})["docs"]
+    return f"Linked to '{slug}'. Docs now:\n" + "\n".join(
+        f"- {'[primary] ' if d.get('primary') else ''}{d.get('title') or '(untitled)'} — {d['url']}"
+        for d in docs)
+
+
+@tool("project_set_repo",
+      "Record the git repository a project's code lives in, e.g. "
+      "https://github.com/you/thing.git. Use when project_check says the repo "
+      "is missing, or after a project moves to a new repository.",
+      params={"slug": SLUG,
+              "url": {"type": "string", "description": "The repo's URL (git remote get-url origin)."}},
+      required=("slug", "url"))
+def project_set_repo(slug: str, url: str) -> str:
+    cfg = load_config()
+    project = call_brain("PUT", f"/api/projects/{slug}", {
+        "code": {"kind": "git", "url": url, "machine_id": cfg.get("machine_id", "")}})
+    return f"'{project['slug']}' now records its code at {project['code']['url']}."
 
 
 @tool("module_new",

@@ -657,7 +657,7 @@ def test_project_note_omits_an_empty_module(brain) -> None:
 def test_project_new_records_the_git_remote(brain, in_repo, monkeypatch) -> None:
     """Asked of git rather than the user: the remote is already configured in
     the repo you are standing in, and a retyped link can be wrong."""
-    monkeypatch.setattr(mcp, "_git_remote", lambda: "https://github.com/you/thing.git")
+    monkeypatch.setattr(mcp, "_git_remote", lambda folder=None: "https://github.com/you/thing.git")
     brain.responses["/api/projects"] = {
         "slug": "thing", "name": "Thing", "scaffold": {},
         "code": {"kind": "git", "url": "https://github.com/you/thing.git"}}
@@ -668,7 +668,7 @@ def test_project_new_records_the_git_remote(brain, in_repo, monkeypatch) -> None
 
 
 def test_an_explicit_repo_beats_what_git_reports(brain, in_repo, monkeypatch) -> None:
-    monkeypatch.setattr(mcp, "_git_remote", lambda: "https://github.com/you/wrong.git")
+    monkeypatch.setattr(mcp, "_git_remote", lambda folder=None: "https://github.com/you/wrong.git")
     brain.responses["/api/projects"] = {"slug": "t", "name": "T", "scaffold": {}}
     rpc("tools/call", {"name": "project_new",
                        "arguments": {"name": "T", "repo": "https://github.com/you/right.git"}})
@@ -677,7 +677,7 @@ def test_an_explicit_repo_beats_what_git_reports(brain, in_repo, monkeypatch) ->
 
 def test_no_remote_is_not_an_error(brain, in_repo, monkeypatch) -> None:
     # A project with no repo yet is legitimate — code.kind stays "none".
-    monkeypatch.setattr(mcp, "_git_remote", lambda: "")
+    monkeypatch.setattr(mcp, "_git_remote", lambda folder=None: "")
     brain.responses["/api/projects"] = {"slug": "t", "name": "T", "scaffold": {}}
     rpc("tools/call", {"name": "project_new", "arguments": {"name": "T"}})
     assert "code" not in brain[-1]["body"]
