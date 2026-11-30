@@ -10,6 +10,7 @@ server side is tested in the brain's own suite.
 from __future__ import annotations
 
 import hashlib
+import base64
 import json
 from pathlib import Path
 
@@ -349,3 +350,55 @@ def test_a_command_the_user_wrote_is_never_replaced(tmp_path) -> None:
     (dst / "check.md").write_text("theirs")
     client.install_commands(src, dst)
     assert (dst / "check.md").read_text() == "theirs"
+
+
+def _library(tmp_path):
+    root = tmp_path / "assets" / "projects"
+    for rel in ("pixelcraft/sprites/sheets/vines.png", "pixelcraft/sprites/sheets/vines.json",
+                "pixelcraft/references/trees/oak.png", "pixelcraft/palettes/earth.png",
+                "pixelcraft/exports/blocks/dirt.png", "pixelcraft/STYLE.md",
+                "pixelcraft/sprites/.hidden.png", "Bad Folder/x.png"):
+        f = root / rel
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_bytes(rel.encode())
+    return root
+
+
+def test_only_generated_images_and_sidecars_are_offered(tmp_path) -> None:
+    paths = sorted(f["path"] for f in client.local_images(_library(tmp_path)))
+    assert paths == ["sprites/sheets/vines.json", "sprites/sheets/vines.png"]
+
+
+def test_image_sync_uploads_what_is_wanted_within_budget(tmp_path, monkeypatch) -> None:
+    root = _library(tmp_path)
+    monkeypatch.setattr(client, "image_root", lambda: root)
+    monkeypatch.setattr(client, "IMAGE_BUDGET_FILES", 1)
+    calls = []
+
+    def fake(cfg, path, body, **kw):
+        calls.append((path, body))
+        if path.endswith("/images/check"):
+            return {"want": [{"folder": f["folder"], "path": f["path"]} for f in body["files"]]}
+        return {}
+
+    monkeypatch.setattr(client, "post", fake)
+    result = client.sync_images({})
+    assert result == {"offered": 2, "sent": 1, "failed": 0, "pending": 1}
+    upload = next(b for p, b in calls if p.endswith("/images/upload"))
+    # _library writes each file's own library path as its contents.
+    assert base64.b64decode(upload["content_b64"]) == f"pixelcraft/{upload['path']}".encode()
+
+
+def test_a_failed_image_does_not_stop_the_rest(tmp_path, monkeypatch) -> None:
+    root = _library(tmp_path)
+    monkeypatch.setattr(client, "image_root", lambda: root)
+
+    def fake(cfg, path, body, **kw):
+        if path.endswith("/images/check"):
+            return {"want": [{"folder": f["folder"], "path": f["path"]} for f in body["files"]]}
+        if body["path"].endswith(".json"):
+            raise SystemExit("HTTP 400")
+        return {}
+
+    monkeypatch.setattr(client, "post", fake)
+    assert client.sync_images({})["sent"] == 1

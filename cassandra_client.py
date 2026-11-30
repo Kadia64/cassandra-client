@@ -18,10 +18,12 @@ so it is the one file here worth protecting.
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import json
 import os
 import platform
+import re
 import socket
 import subprocess
 import sys
@@ -30,7 +32,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 CONFIG = Path.home() / ".cassandra" / "client.json"
 DEFAULT_INTERVAL = 300
 TIMEOUT = 60
@@ -476,6 +478,89 @@ def cmd_update(args) -> None:
         print(f"already on the wanted version ({want})")
 
 
+# ---- generated images -------------------------------------------------------
+# The art kit (~/assets) keeps each project's generated images under
+# projects/<folder>/, with a .json sidecar holding the prompt. Those are uploaded
+# to the brain so every project page can show them (src/ai/images.py there).
+# Upload-only, like transcripts. Not uploaded: references/ (collected, not
+# generated), palettes/, exports/ (game-ready sheets), workflows/.
+
+IMAGE_EXT = {".png", ".gif", ".webp", ".jpg", ".jpeg"}
+IMAGE_SKIP = {"references", "palettes", "exports", "workflows", "__pycache__"}
+IMAGE_PART = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._()+-]{0,127}$")
+IMAGE_FOLDER = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
+# Per pass, so a first sync of a large library spreads over a few heartbeats
+# instead of holding one for minutes.
+IMAGE_BUDGET_FILES = 400
+IMAGE_BUDGET_BYTES = 40 * 1024 * 1024
+
+_hash_cache: dict[str, tuple[int, float, str]] = {}
+
+
+def image_root() -> Path:
+    return Path(os.environ.get("CASSANDRA_ASSETS") or Path.home() / "assets") / "projects"
+
+
+def local_images(root: Path) -> list[dict]:
+    """Every generated image and sidecar under `root`, hashed (cached by size+mtime)."""
+    out = []
+    if not root.is_dir():
+        return out
+    for folder in sorted(root.iterdir()):
+        if not folder.is_dir() or not IMAGE_FOLDER.match(folder.name):
+            continue
+        for f in sorted(folder.rglob("*")):
+            rel = f.relative_to(folder)
+            if (not f.is_file() or f.suffix.lower() not in IMAGE_EXT | {".json"}
+                    or len(rel.parts) > 6
+                    or any(p.lower() in IMAGE_SKIP for p in rel.parts[:-1])
+                    or not all(IMAGE_PART.match(p) for p in rel.parts)):
+                continue
+            st = f.stat()
+            cached = _hash_cache.get(str(f))
+            if cached and cached[:2] == (st.st_size, st.st_mtime):
+                digest = cached[2]
+            else:
+                digest = hashlib.sha256(f.read_bytes()).hexdigest()
+                _hash_cache[str(f)] = (st.st_size, st.st_mtime, digest)
+            out.append({"folder": folder.name, "path": rel.as_posix(), "hash": digest,
+                        "bytes": st.st_size, "file": str(f)})
+    return out
+
+
+def sync_images(cfg: dict) -> dict:
+    """One pass: offer, upload what is wanted within the budget. Never raises."""
+    files = local_images(image_root())
+    if not files:
+        return {"offered": 0, "sent": 0, "failed": 0}
+    want = post(cfg, "/api/fleet/images/check", {"files": [
+        {k: f[k] for k in ("folder", "path", "hash")} for f in files]})["want"]
+    by_key = {(f["folder"], f["path"]): f for f in files}
+    sent = failed = spent = 0
+    for w in want:
+        f = by_key.get((w.get("folder"), w.get("path")))
+        if f is None:
+            continue
+        if sent >= IMAGE_BUDGET_FILES or spent + f["bytes"] > IMAGE_BUDGET_BYTES:
+            break                                   # the rest go next pass
+        try:
+            data = Path(f["file"]).read_bytes()
+            post(cfg, "/api/fleet/images/upload", {
+                "folder": f["folder"], "path": f["path"],
+                "content_b64": base64.b64encode(data).decode("ascii"),
+                "mtime": Path(f["file"]).stat().st_mtime})
+        except (OSError, SystemExit) as exc:
+            print(f"  image failed {f['folder']}/{f['path']}: {exc}")
+            failed += 1
+            continue
+        sent += 1
+        spent += f["bytes"]
+    if sent or failed:
+        print(f"images: {sent} sent, {failed} failed, {max(0, len(want) - sent - failed)} left")
+    return {"offered": len(files), "sent": sent, "failed": failed,
+            "pending": max(0, len(want) - sent - failed)}
+
+
 # ---- slash commands ---------------------------------------------------------
 # The commands every machine should have (/cassandra:check, /cassandra:new-project)
 # live in this repo's commands/ and are copied into the user's own command folder,
@@ -548,6 +633,19 @@ def cmd_watch(args) -> None:
                 print(f"sync failed: {exc}")
             except Exception as exc:        # noqa: BLE001 — same reasoning
                 print(f"sync error: {exc!r}")
+            # Images after transcripts, and in their own try: a broken image
+            # must never cost a transcript its upload.
+            try:
+                # Only where the server asks for it: the VM's ~/assets is a
+                # different library and must not feed project Images.
+                result = (sync_images(cfg) if beat.get("config", {}).get("images")
+                          else {"skipped": True})
+                if LAST_SYNC is not None:
+                    LAST_SYNC["images"] = result
+            except SystemExit as exc:
+                print(f"image sync failed: {exc}")
+            except Exception as exc:        # noqa: BLE001
+                print(f"image sync error: {exc!r}")
         time.sleep(interval)
 
 

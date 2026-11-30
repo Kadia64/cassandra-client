@@ -34,6 +34,15 @@ How to apply the common fixes:
   code, CLAUDE.md, the roadmap and `project_recent`. Then `project_doc_add(slug=..., url=...,
   title=..., primary=true)`. If the Claude Docs tools are not available in this session, say so and
   skip it.
+- **No dev tools recorded** → only matters if the project has one. Look for a small web server
+  under `tools/` (a tuner, a viewer). If there is one, check what address it listens on: it should
+  listen on this machine's Tailscale address and on localhost, never `0.0.0.0` and not localhost
+  alone. Offer to fix the bind if needed, then `project_tool_add(slug=..., name=..., port=...,
+  path=<the script that starts it>, description=...)`.
+- **Generated images missing** → if images for this project were generated in a session, they
+  belong in the art kit at `~/assets/projects/<slug>/` with their `.json` sidecar; they sync to the
+  project's Images tab from there. Offer to move any that were saved loose in the repo, keeping
+  in the repo only what the game uses.
 - **Transcripts not arriving / sync failing** → show the user `systemctl --user status
   cassandra-client` and its recent log; do not try to fix the client from here.
 

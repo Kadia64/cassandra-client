@@ -814,6 +814,32 @@ def project_doc_add(slug: str, url: str, title: str = "", primary: bool = False)
         for d in docs)
 
 
+@tool("project_tool_add",
+      "Record a dev tool for a project — a small web app that runs beside it on "
+      "a dev machine, like a tuning editor or a scene viewer. The project page "
+      "then shows it, whether it is running, and an Open link over the tailnet. "
+      "The tool must listen on the machine's Tailscale address (and localhost), "
+      "not only on localhost, or it cannot be reached. Same name again replaces it.",
+      params={"slug": SLUG,
+              "name": {"type": "string", "description": "e.g. 'Tuning editor'."},
+              "port": {"type": "integer", "description": "The port it listens on."},
+              "path": {"type": "string",
+                       "description": "Repo-relative script that starts it, e.g. tools/tuning-ui/open.sh."},
+              "description": {"type": "string", "description": "One line: what it is for."},
+              "machine_id": {"type": "string",
+                             "description": "Which machine runs it. Default: this one."}},
+      required=("slug", "name", "port"))
+def project_tool_add(slug: str, name: str, port: int, path: str = "", description: str = "",
+                     machine_id: str = "") -> str:
+    machine = machine_id or load_config().get("machine_id", "")
+    tools = call_brain("POST", f"/api/projects/{slug}/tools", {
+        "name": name, "port": port, "path": path, "description": description,
+        "machine_id": machine})["tools"]
+    return f"Recorded. '{slug}' tools:\n" + "\n".join(
+        f"- {t['name']} — {t['machine_id']}:{t['port']}" + (f" ({t['path']})" if t.get("path") else "")
+        for t in tools)
+
+
 @tool("project_set_repo",
       "Record the git repository a project's code lives in, e.g. "
       "https://github.com/you/thing.git. Use when project_check says the repo "
