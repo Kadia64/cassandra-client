@@ -846,6 +846,29 @@ def search_transcripts(query: str, source: str = "", project: str = "",
     return "\n".join(lines)
 
 
+def _lineage_lines(rel: dict) -> list[str]:
+    """Forks and copies, so a reader knows this is not the whole conversation.
+
+    Said up front because the failure it prevents is quiet: a fork opens with
+    its parent's history, and without this it reads as one session that changed
+    its mind halfway through.
+    """
+    def ids(key: str) -> str:
+        return ", ".join(f"{r['id']} ({(r.get('cwd') or r.get('dirname') or '').rstrip('/').split('/')[-1]})"
+                         for r in rel.get(key) or [])
+    lines = []
+    if rel.get("parent_session"):
+        where = ids("parents") or f"session {rel['parent_session'][:8]}, not synced"
+        lines.append(f"Forked from {where}; everything before the split is the parent's history.")
+    for key, label in (("forks", "Forks of this session"),
+                       ("siblings", "Other forks of the same parent"),
+                       ("copies", "Same session continued in another folder"),
+                       ("branches", "Shares its opening with")):
+        if rel.get(key):
+            lines.append(f"{label}: {ids(key)}")
+    return lines
+
+
 @tool("read_transcript",
       "Read one past conversation, by the id search_transcripts returned. "
       "Long conversations are paged — pass offset to continue.",
@@ -863,7 +886,9 @@ def read_transcript(id: str, offset: int = 0, limit: int = 40) -> str:
         return f"No turns at offset {offset}."
 
     out = [f"{got.get('title') or '(untitled)'} — turns {offset}–{offset + len(turns)} "
-           f"of {got.get('total', '?')}", ""]
+           f"of {got.get('total', '?')}"]
+    out += _lineage_lines(got.get("relations") or {}) if offset == 0 else []
+    out.append("")
     for turn in turns:
         said = []
         for block in turn.get("blocks", []):

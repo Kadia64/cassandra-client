@@ -274,3 +274,55 @@ def test_a_marker_without_an_id_is_ignored(tmp_path) -> None:
     (tmp_path / ".claude").mkdir()
     (tmp_path / ".claude/cassandra.json").write_text('{"slug": "demo"}')
     assert client.read_marker(str(tmp_path)) is None
+
+
+def test_one_failing_upload_does_not_stop_the_rest(tmp_path, monkeypatch) -> None:
+    """The bazzite outage: the first file the server refused ended the pass."""
+    calls: list = []
+    _make_transcript(tmp_path, "-a-work", "/a/work", "aaaa-1111")
+    _make_transcript(tmp_path, "-a-work", "/a/work", "bbbb-2222")
+    _stub_server(monkeypatch, tmp_path, ["aaaa-1111", "bbbb-2222"], calls)
+    stub = client.post
+
+    def refuse_the_first(cfg, path, body, **kw):
+        if path.endswith("/upload") and body["session_id"] == "aaaa-1111":
+            calls.append((path, body))
+            raise SystemExit("/api/fleet/sync/upload failed: HTTP 400 too large")
+        return stub(cfg, path, body, **kw)
+
+    monkeypatch.setattr(client, "post", refuse_the_first)
+    assert client.cmd_sync(object(), exclude=[]) == 1
+    assert [b["session_id"] for p, b in calls if p.endswith("/upload")] == ["aaaa-1111", "bbbb-2222"]
+    assert client.LAST_SYNC["sent"] == 1
+    assert client.LAST_SYNC["failed"][0]["session_id"] == "aaaa-1111"
+
+
+def test_two_folder_copies_of_one_session_are_both_offered_and_sent(tmp_path, monkeypatch) -> None:
+    calls: list = []
+    _make_transcript(tmp_path, "-a-old", "/a/old", "aaaa-1111")
+    _make_transcript(tmp_path, "-a-new", "/a/new", "aaaa-1111")
+    _stub_server(monkeypatch, tmp_path, [], calls)
+    stub = client.post
+
+    def want_both(cfg, path, body, **kw):
+        if path.endswith("/check"):
+            calls.append((path, body))
+            return {"want": ["aaaa-1111"],
+                    "want_files": [{"session_id": "aaaa-1111", "dirname": "-a-old"},
+                                   {"session_id": "aaaa-1111", "dirname": "-a-new"}]}
+        return stub(cfg, path, body, **kw)
+
+    monkeypatch.setattr(client, "post", want_both)
+    assert client.cmd_sync(object(), exclude=[]) == 2
+    offered = next(b for p, b in calls if p.endswith("/check"))["files"]
+    assert sorted(f["dirname"] for f in offered) == ["-a-new", "-a-old"]
+    assert sorted(b["dirname"] for p, b in calls if p.endswith("/upload")) == ["-a-new", "-a-old"]
+
+
+def test_the_last_sync_rides_on_the_heartbeat(tmp_path, monkeypatch) -> None:
+    calls: list = []
+    _stub_server(monkeypatch, tmp_path, [], calls)
+    monkeypatch.setattr(client, "LAST_SYNC", {"at": "t", "offered": 3, "sent": 0, "failed": []})
+    client.try_heartbeat(client.load_config())
+    beat = next(b for p, b in calls if p.endswith("/heartbeat"))
+    assert beat["sync"]["offered"] == 3

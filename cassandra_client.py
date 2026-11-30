@@ -30,10 +30,19 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-VERSION = "0.3.3"
+VERSION = "0.4.0"
 CONFIG = Path.home() / ".cassandra" / "client.json"
 DEFAULT_INTERVAL = 300
 TIMEOUT = 60
+
+# The last sync pass, reported on the next heartbeat so the server can see a
+# machine that is checking in fine while every upload fails. That went
+# unnoticed for six weeks on bazzite (2026-10-13 → 2026-11-29).
+LAST_SYNC: dict | None = None
+
+
+def now() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 # This file's own checkout — updates are `git fetch` + `git checkout <sha>`
 # against the public client repo.
@@ -389,35 +398,51 @@ def cmd_sync(args, exclude: list[str] | None = None,
         print(f"no transcripts under {root}")
         return 0
 
-    by_id = {s["session_id"]: s for s in sessions}
-    want = post(cfg, "/api/fleet/sync/check",
-                {"files": [{"session_id": s["session_id"], "hash": s["hash"]}
-                           for s in sessions]})["want"]
+    global LAST_SYNC
+    # Keyed by folder as well: resuming a session from another directory makes
+    # Claude Code copy it there under the same session id, so one id can be two
+    # files that both keep growing.
+    by_key = {(s["session_id"], s["dirname"]): s for s in sessions}
+    answer = post(cfg, "/api/fleet/sync/check",
+                  {"files": [{"session_id": s["session_id"], "dirname": s["dirname"],
+                              "hash": s["hash"]} for s in sessions]})
+    if "want_files" in answer:
+        want = [by_key.get((w.get("session_id"), w.get("dirname"))) for w in answer["want_files"]]
+    else:                                   # a server older than this client
+        wanted = set(answer.get("want") or [])
+        want = [s for s in sessions if s["session_id"] in wanted]
+    want = [s for s in want if s is not None]
     if not want:
         print(f"{len(sessions)} transcript(s), all up to date")
+        LAST_SYNC = {"at": now(), "offered": len(sessions), "sent": 0, "failed": []}
         return 0
 
-    sent = 0
-    for session_id in want:
-        session = by_id.get(session_id)
-        if session is None:
-            continue
+    sent, failed = 0, []
+    for session in want:
+        session_id = session["session_id"]
+        # One file failing must not stop the rest. It used to: the first error
+        # ended the pass, so a single oversized transcript near the front of the
+        # queue blocked every upload behind it for weeks.
         try:
             content = Path(session["path"]).read_text(encoding="utf-8", errors="replace")
-        except OSError as exc:
-            print(f"  skip {session_id}: {exc}")
+            result = post(cfg, "/api/fleet/sync/upload", {
+                "session_id": session_id,
+                "cwd": session["cwd"],
+                "project_id": session.get("project_id") or "",
+                "dirname": session["dirname"],
+                "content": content,
+            })
+        except (OSError, SystemExit) as exc:
+            print(f"  failed {session_id[:8]}… ({session['bytes']:,}B): {exc}")
+            failed.append({"session_id": session_id, "dirname": session["dirname"],
+                           "error": str(exc)})
             continue
-        result = post(cfg, "/api/fleet/sync/upload", {
-            "session_id": session_id,
-            "cwd": session["cwd"],
-            "project_id": session.get("project_id") or "",
-            "dirname": session["dirname"],
-            "content": content,
-        })
         where = result.get("project") or "inbox"
         print(f"  sent {session_id[:8]}… ({session['bytes']:,}B) → {where}")
         sent += 1
-    print(f"uploaded {sent} of {len(sessions)} transcript(s)")
+    LAST_SYNC = {"at": now(), "offered": len(sessions), "sent": sent, "failed": failed}
+    print(f"uploaded {sent} of {len(sessions)} transcript(s)"
+          + (f", {len(failed)} failed" if failed else ""))
     return sent
 
 
@@ -428,8 +453,10 @@ def try_heartbeat(cfg: dict) -> dict | None:
     watchdog needs, so a failure here is data, not a crash.
     """
     try:
-        return post(cfg, "/api/fleet/heartbeat",
-                    {"current_sha": current_sha(), "client_version": VERSION})
+        body = {"current_sha": current_sha(), "client_version": VERSION}
+        if LAST_SYNC is not None:
+            body["sync"] = LAST_SYNC
+        return post(cfg, "/api/fleet/heartbeat", body)
     except SystemExit as exc:
         print(f"heartbeat failed: {exc}")
         return None
