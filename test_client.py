@@ -402,3 +402,36 @@ def test_a_failed_image_does_not_stop_the_rest(tmp_path, monkeypatch) -> None:
 
     monkeypatch.setattr(client, "post", fake)
     assert client.sync_images({})["sent"] == 1
+
+
+def test_skills_are_installed_and_kept_in_step(tmp_path) -> None:
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    (src / "art").mkdir(parents=True)
+    (src / "art" / "SKILL.md").write_text("v1")
+    (src / "old").mkdir()
+    (src / "old" / "SKILL.md").write_text("old")
+    (src / "notaskill").mkdir()                              # no SKILL.md: ignored
+    assert sorted(client.install_skills(src, dst)) == ["art", "old"]
+    assert client.install_skills(src, dst) == []             # nothing changed
+
+    (src / "art" / "SKILL.md").write_text("v2")
+    (src / "old" / "SKILL.md").unlink(); (src / "old").rmdir()
+    assert sorted(client.install_skills(src, dst)) == ["-old", "art"]
+    assert (dst / "art" / "SKILL.md").read_text() == "v2" and not (dst / "old").exists()
+    assert not (dst / "notaskill").exists()
+
+
+def test_a_skill_the_user_wrote_is_never_replaced_but_an_identical_one_is_adopted(tmp_path) -> None:
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    for name in ("mine", "same"):
+        (src / name).mkdir(parents=True)
+        (src / name / "SKILL.md").write_text("ours")
+    (dst / "mine").mkdir(parents=True)
+    (dst / "mine" / "SKILL.md").write_text("theirs")
+    (dst / "same").mkdir()
+    (dst / "same" / "SKILL.md").write_text("ours")
+    assert client.install_skills(src, dst) == []
+    assert (dst / "mine" / "SKILL.md").read_text() == "theirs"
+    (src / "same" / "SKILL.md").write_text("ours v2")       # adopted, so it now follows
+    assert client.install_skills(src, dst) == ["same"]
+    assert (dst / "mine" / "SKILL.md").read_text() == "theirs"

@@ -24,6 +24,7 @@ import json
 import os
 import platform
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -598,12 +599,59 @@ def install_commands(src: Path = COMMANDS_SRC, dst: Path = COMMANDS_DST) -> list
     return changed
 
 
+# ---- skills -----------------------------------------------------------------
+# Same idea for skills: this repo's skills/<name>/ folders are copied to
+# ~/.claude/skills/<name>/ on every machine. Skills have no namespace, so the
+# ownership rule matters more: a folder already there that this client did not
+# install is left alone, unless it is already identical to ours, in which case
+# it is adopted (that is how a skill written by hand on one machine and then
+# moved into this repo becomes managed on that machine too).
+
+SKILLS_SRC = HERE / "skills"
+SKILLS_DST = Path.home() / ".claude" / "skills"
+
+
+def _tree(root: Path) -> dict[str, bytes]:
+    return {p.relative_to(root).as_posix(): p.read_bytes()
+            for p in sorted(root.rglob("*")) if p.is_file() and "__pycache__" not in p.parts}
+
+
+def install_skills(src: Path = SKILLS_SRC, dst: Path = SKILLS_DST) -> list[str]:
+    """Sync the shipped skills into `dst`. Returns what changed."""
+    if not src.is_dir():
+        return []
+    dst.mkdir(parents=True, exist_ok=True)
+    manifest = dst / COMMANDS_MANIFEST
+    previous = set(manifest.read_text(encoding="utf-8").split()) if manifest.is_file() else set()
+    shipped = {d.name: _tree(d) for d in sorted(src.iterdir())
+               if d.is_dir() and (d / "SKILL.md").is_file()}
+    owned, changed = set(), []
+    for name, files in shipped.items():
+        target = dst / name
+        current = _tree(target) if target.is_dir() else None
+        if current is not None and name not in previous and current != files:
+            continue                        # the user's own skill — not ours to replace
+        owned.add(name)
+        if current != files:
+            if target.is_dir():
+                shutil.rmtree(target)
+            for rel, body in files.items():
+                (target / rel).parent.mkdir(parents=True, exist_ok=True)
+                (target / rel).write_bytes(body)
+            changed.append(name)
+    for name in previous - set(shipped):    # retired skills
+        shutil.rmtree(dst / name, ignore_errors=True)
+        changed.append(f"-{name}")
+    manifest.write_text("".join(f"{n}\n" for n in sorted(owned)), encoding="utf-8")
+    return changed
+
+
 def cmd_watch(args) -> None:
     interval = args.interval
     try:
-        changed = install_commands()
+        changed = install_commands() + install_skills()
         if changed:
-            print(f"commands: {', '.join(changed)}")
+            print(f"commands/skills: {', '.join(changed)}")
     except OSError as exc:                  # never worth stopping the sync over
         print(f"commands not installed: {exc}")
     print(f"watching every {interval}s — ctrl-c to stop")
